@@ -6,6 +6,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 STAMP_FILE="${BUILD_DIR}/.last-installed-ver"
 LOCK_FILE="${BUILD_DIR}/.update.lock"
+LOG_FILE="${BUILD_DIR}/update.log"
+PREV_LOG_FILE="${BUILD_DIR}/update.log.prev"
+FAILURE_LOG_FILE="${BUILD_DIR}/last-failure.log"
+MAX_LOG_BYTES=524288 # 512 KiB
 UPSTREAM_URL="https://github.com/cutefishos/video-player.git"
 REQUIRED_PKGS=(
     cmake
@@ -147,6 +151,51 @@ if ! flock -n 9; then
     exit 1
 fi
 
+# Persist logs in build/ (gitignored) so apt-triggered and manual failures are
+# easy to inspect later. Rotate once update.log exceeds 512 KiB.
+if [[ "$STAMP_ONLY" == false ]]; then
+    if [[ -f "$LOG_FILE" ]]; then
+        log_size="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+        if (( log_size > MAX_LOG_BYTES )); then
+            mv -f "$LOG_FILE" "$PREV_LOG_FILE"
+        fi
+    fi
+    exec > >(tee -a "$LOG_FILE") 2>&1
+    RUN_TS="$(date -Iseconds)"
+    RUN_MODE="manual"
+    [[ "$BUILD_ONLY" == true ]] && RUN_MODE="build-only (systemd)"
+    [[ "$NO_INSTALL" == true ]] && RUN_MODE="no-install"
+    echo ""
+    echo "=== [${RUN_TS}] update.sh (${RUN_MODE}) ==="
+    echo "HEAD:            $(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+    echo "Installed stamp: $(current_pkg_stamp || echo 'not-installed')"
+    echo "Recorded stamp:  $([[ -f "$STAMP_FILE" ]] && cat "$STAMP_FILE" || echo '(none)')"
+    on_exit() {
+        local rc=$?
+        local end_ts
+        end_ts="$(date -Iseconds)"
+        if (( rc == 0 )); then
+            rm -f "$FAILURE_LOG_FILE"
+            echo "=== [${end_ts}] RESULT: OK ==="
+        else
+            echo "=== [${end_ts}] RESULT: FAILED (exit=${rc}) ==="
+            if [[ ! -f "$FAILURE_LOG_FILE" ]]; then
+                {
+                    echo "timestamp: ${end_ts}"
+                    echo "mode:      ${RUN_MODE}"
+                    echo "exit_code: ${rc}"
+                    echo "head:      $(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+                    echo "installed: $(current_pkg_stamp || echo 'not-installed')"
+                    echo "--- tail of ${LOG_FILE} ---"
+                    tail -n 120 "$LOG_FILE" 2>/dev/null || true
+                } > "$FAILURE_LOG_FILE"
+            fi
+            echo "Failure details saved to: ${FAILURE_LOG_FILE}"
+        fi
+    }
+    trap on_exit EXIT
+fi
+
 if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]]; then
     echo "ERROR: Working tree has uncommitted changes; aborting to keep installed binary safe." >&2
     git -C "$ROOT_DIR" status --short >&2
@@ -179,6 +228,20 @@ if [[ "$need_fetch" == true ]]; then
 
     echo "Rebasing HEAD onto ${TARGET_REF}..."
     if ! git -C "$ROOT_DIR" rebase "$TARGET_REF"; then
+        {
+            echo "timestamp:  $(date -Iseconds)"
+            echo "reason:     rebase-conflict"
+            echo "mode:       ${RUN_MODE}"
+            echo "head:       $(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+            echo "target_ref: ${TARGET_REF}"
+            echo "installed:  $(current_pkg_stamp || echo 'not-installed')"
+            echo "--- conflicting files ---"
+            git -C "$ROOT_DIR" diff --name-only --diff-filter=U 2>/dev/null || true
+            echo "--- git status --short ---"
+            git -C "$ROOT_DIR" status --short 2>/dev/null || true
+            echo "--- git diff (conflict hunks) ---"
+            git -C "$ROOT_DIR" diff 2>/dev/null || true
+        } > "$FAILURE_LOG_FILE"
         if [[ "$BUILD_ONLY" == true ]]; then
             echo "ERROR: Rebase conflict onto ${TARGET_REF} during automatic build; aborting rebase to keep repo clean." >&2
             git -C "$ROOT_DIR" rebase --abort || true
