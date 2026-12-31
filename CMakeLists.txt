@@ -66,6 +66,8 @@ add_library(player-ui STATIC
     src/views/touchpadzoom.cpp
     src/views/videoview.cpp
     src/views/widgets.cpp
+    src/views/zoomengine.cpp
+    src/views/zoomgl.cpp
     ${VIDEO_PLAYER_EMBEDDED}
 )
 target_include_directories(player-ui PUBLIC src src/views)

@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "touchpadzoom.h"
+#include "zoomengine.h"
 
 #include "base/signal.h"
 #include "base/weak_ptr.h"
@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -38,18 +39,19 @@ public:
 
     bool isValid() const;
     void setGeometry(const cutefish::ui::RectF& rect);
-    void setTransform(double zoomLog2, double visualZoomLog2, double panX, double panY,
-                      double visualPanX, double visualPanY,
-                      bool pinching, bool scrolling, Player::Size videoSize,
-                      const TouchpadZoom::Coast& coast);
-    bool takeCoast(TouchpadZoom::Coast& out);
-    void resetTransform();
+    uint64_t postZoomCommand(const ZoomCommand& cmd);
+    ZoomSnapshot zoomSnapshot() const;
 
     // On the window's loop: the thread could not set up mpv's OpenGL output.
     std::function<void()> onFailed;
+    // On the window's loop: coalesced zoom factor change (tenths, e.g. 20 = 2.0x).
+    std::function<void(int displayTenths)> onZoomOsd;
 
 private:
     void run();
+    void notifyOsd(int tenths);
+    void clearOsd();
+    void repostOsd();
     void releaseOutput(mpv_render_context* context);
     void stopThread();
     void fail();
@@ -63,19 +65,11 @@ private:
     std::condition_variable m_wake;
     bool m_stopping = false;
     bool m_dirty = true;
-    bool m_resetPending = false;
-    bool m_pinching = false;
-    bool m_scrolling = false;
-    bool m_hasCoast = false;
-    std::atomic<bool> m_hasCoastAtomic = false;
-    double m_zoomLog2 = 0.0;
-    double m_visualZoomLog2 = 0.0;
-    double m_panX = 0.0;
-    double m_panY = 0.0;
-    double m_visualPanX = 0.0;
-    double m_visualPanY = 0.0;
-    Player::Size m_videoSize;
-    TouchpadZoom::Coast m_coast;
+    bool m_zoomDirty = false;
+    ZoomCommandRing m_zoomQueue;
+    std::atomic<uint64_t> m_snapshot{ZoomSnapshot{}.pack()};
+    std::atomic<int> m_osdTenths{-1};
+    std::atomic<bool> m_osdPosted{false};
     std::atomic<bool> m_contextReady = false;
     // Taken on the window's loop for the thread to hand back.
     cutefish::base::WeakPtr<VideoSurface> m_selfWeak;
@@ -95,13 +89,12 @@ public:
     bool usesSurface() const { return m_surface != nullptr; }
     // The output, to outlive the window it shows in.
     std::unique_ptr<VideoSurface> takeSurface();
-    void setTransform(double zoomLog2, double visualZoomLog2, double panX, double panY,
-                      double visualPanX, double visualPanY,
-                      bool pinching, bool scrolling, Player::Size videoSize,
-                      const TouchpadZoom::Coast& coast);
-    bool takeCoast(TouchpadZoom::Coast& out);
-    void resetTransform();
-    bool isZoomed() const { return m_zoomed; }
+    uint64_t postZoomCommand(const ZoomCommand& cmd);
+    ZoomSnapshot zoomSnapshot() const;
+    bool isZoomed() const { return zoomSnapshot().zoomed; }
+
+    // On the window's loop: coalesced zoom factor change (tenths, e.g. 20 = 2.0x).
+    std::function<void(int displayTenths)> onZoomOsd;
 
 protected:
     void layout() override;
@@ -115,5 +108,6 @@ private:
     std::unique_ptr<VideoSurface> m_surface;
     std::unique_ptr<SoftwareVideo> m_software;
     cutefish::base::Subscription m_frames;
-    bool m_zoomed = false;
+    ZoomEngine m_fallbackEngine;
+    uint64_t m_fallbackSeq = 1;
 };

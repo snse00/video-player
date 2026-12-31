@@ -397,10 +397,14 @@ TouchpadZoom::Outcome TouchpadZoom::handleScroll(const ScrollEvent& event, doubl
         m_scrolling = true;
     }
 
-    // Nominal 60 Hz dt on the first packet keeps gentle nudges at exact 1.0x gain.
-    const double dtSec = (!starting && m_lastScrollMs >= 0.0)
-            ? std::clamp((timeMs - m_lastScrollMs) / 1000.0, 0.004, 0.1)
-            : (1.0 / 60.0);
+    // Nominal 60 Hz dt on the first packet, or after uint32_t Wayland timestamp
+    // wraparound (49.7 days uptime) / out-of-order jumps.
+    double dtSec = 1.0 / 60.0;
+    if (!starting && m_lastScrollMs >= 0.0) {
+        const double deltaMs = timeMs - m_lastScrollMs;
+        if (deltaMs > 0.0 && deltaMs <= 200.0)
+            dtSec = std::clamp(deltaMs / 1000.0, 0.004, 0.1);
+    }
     m_lastScrollMs = timeMs;
 
     // Smooth instantaneous packet speed so Wayland/I2C timing jitter cannot make

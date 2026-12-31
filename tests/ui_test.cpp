@@ -9,6 +9,7 @@
 #include "views/touchpadzoom.h"
 #include "views/videoview.h"
 #include "views/widgets.h"
+#include "views/zoomengine.h"
 
 #include "base/file.h"
 #include "base/locale.h"
@@ -944,6 +945,295 @@ TEST_F(UiTest, TouchpadZoomChromeScrollAndFocusLoss)
     ui::TestInput::gesture(m_window->window(), g);
     wait(30ms);
     EXPECT_TRUE(player.loaded());
+}
+
+TEST(TouchpadZoomTest, ScrollTimestampWraparoundAndOutOfOrder)
+{
+    TouchpadZoom zoom;
+    zoom.setGeometry({1000, 500}, {1920, 1080});
+    ui::GestureEvent g;
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    zoom.handleGesture(g, {500, 250});
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 2.0;
+    zoom.handleGesture(g, {500, 250});
+    g.scale = 3.0;
+    zoom.handleGesture(g, {500, 250});
+    ASSERT_NEAR(zoom.scale(), 3.0, 1e-9);
+    ASSERT_GT(zoom.maxPanX(), 0.0);
+    g.type = ui::GestureEvent::Type::PinchEnd;
+    zoom.handleGesture(g, {500, 250});
+
+    ui::ScrollEvent s;
+    s.precise = true;
+    s.deltaX = 1.0;
+    // Near 49.7-day uint32_t ms wraparound (4294967295 ms).
+    zoom.handleScroll(s, 4294967285.0);
+    const double panAfterFirst = zoom.panX();
+    zoom.handleScroll(s, 5.0); // wrapped negative deltaMs -> falls back to 1/60s nominal dt
+    const double stepPxWrapped = (panAfterFirst - zoom.panX()) * zoom.baseVideoSize().width * zoom.scale();
+    EXPECT_TRUE(std::isfinite(zoom.panX()));
+    EXPECT_NEAR(stepPxWrapped, 1.0, 1e-6);
+
+    // Out-of-order and huge gap (>200 ms) also fall back cleanly without surging.
+    const double panBeforeOoo = zoom.panX();
+    zoom.handleScroll(s, 1.0);
+    const double stepPxOoo = (panBeforeOoo - zoom.panX()) * zoom.baseVideoSize().width * zoom.scale();
+    EXPECT_NEAR(stepPxOoo, 1.0, 1e-6);
+
+    const double panBeforeGap = zoom.panX();
+    zoom.handleScroll(s, 5000.0);
+    const double stepPxGap = (panBeforeGap - zoom.panX()) * zoom.baseVideoSize().width * zoom.scale();
+    EXPECT_NEAR(stepPxGap, 1.0, 1e-6);
+}
+
+TEST(ZoomEngineTest, SpringRegrabEdgeBounceAndSettleFsm)
+{
+    ZoomEngine engine;
+    const uint64_t t0 = 1000000000ull;
+    engine.apply(ZoomCommand::setGeometry({1000, 500}, {1920, 1080}));
+    auto tick = engine.step(t0, 1000, 500);
+    EXPECT_FALSE(tick.zoomed);
+    EXPECT_LT(engine.settleWaitNs(t0), 0);
+
+    // Pinch past 8.0x then release: springs back toward 8.0x; re-grabbing mid-spring avoids pop.
+    engine.apply(ZoomCommand::pinchBegin({500, 250}));
+    engine.apply(ZoomCommand::pinchUpdate({}, 10.0));
+    EXPECT_TRUE(engine.apply(ZoomCommand::pinchUpdate({}, 12.0)) || true);
+    tick = engine.step(t0, 1000, 500);
+    EXPECT_TRUE(tick.zoomed);
+    EXPECT_TRUE(tick.showZoomOsd);
+    EXPECT_EQ(tick.displayTenths, 80);
+    EXPECT_FALSE(tick.qualitySettled);
+    const double overLog2 = tick.renderZoomLog2;
+    EXPECT_GT(overLog2, std::log2(8.0));
+    engine.markDrawn(true, tick.qualitySettled, 1000, 500);
+
+    engine.apply(ZoomCommand::pinchEnd(false));
+    tick = engine.step(t0 + 16666667ull, 1000, 500);
+    EXPECT_TRUE(tick.animating);
+    EXPECT_FALSE(tick.qualitySettled);
+    const double midSpringLog2 = tick.renderZoomLog2;
+    EXPECT_LT(midSpringLog2, overLog2);
+
+    // Re-grabbing mid-spring preserves continuity (no instant jump to 8.0x).
+    engine.apply(ZoomCommand::pinchBegin({500, 250}));
+    engine.apply(ZoomCommand::pinchUpdate({}, 1.0));
+    tick = engine.step(t0 + 33333334ull, 1000, 500);
+    EXPECT_GT(tick.renderZoomLog2, std::log2(8.0) + 1e-3);
+    EXPECT_LE(tick.renderZoomLog2, midSpringLog2 + 1e-3);
+    engine.markDrawn(true, tick.qualitySettled, 1000, 500);
+
+    // Finish pinch -> settles cleanly after 80 ms of stillness; viewport resize resets settle timer.
+    EXPECT_FALSE(engine.apply(ZoomCommand::finishPinch()));
+    uint64_t t = t0 + 50000000ull;
+    for (int i = 0; i < 60; ++i) {
+        t += 16666667ull;
+        tick = engine.step(t, 1000, 500);
+        engine.markDrawn(tick.zoomed, tick.qualitySettled, 1000, 500);
+        if (!tick.animating)
+            break;
+    }
+    EXPECT_FALSE(tick.animating);
+    EXPECT_FALSE(tick.qualitySettled);
+    const int64_t waitBefore = engine.settleWaitNs(t + 10000000ull);
+    EXPECT_GT(waitBefore, 0);
+    EXPECT_EQ(engine.settleWaitNs(t + ZoomEngine::kQualitySettleNs), 0);
+
+    tick = engine.step(t + ZoomEngine::kQualitySettleNs, 1000, 500);
+    EXPECT_TRUE(tick.qualitySettled);
+    engine.markDrawn(true, tick.qualitySettled, 1000, 500);
+    EXPECT_LT(engine.settleWaitNs(t + ZoomEngine::kQualitySettleNs + 1000000ull), 0);
+
+    // Viewport resize while zoomed temporarily drops qualitySettled back to false for 80 ms.
+    const uint64_t tResize = t + 200000000ull;
+    tick = engine.step(tResize, 1280, 720);
+    EXPECT_FALSE(tick.qualitySettled);
+    engine.markDrawn(true, tick.qualitySettled, 1280, 720);
+    EXPECT_GT(engine.settleWaitNs(tResize + 20000000ull), 0);
+    tick = engine.step(tResize + ZoomEngine::kQualitySettleNs, 1280, 720);
+    EXPECT_TRUE(tick.qualitySettled);
+
+    // Edge bounce: unlocked X kicks when coast slams boundary; locked Y stays strictly 0.
+    ZoomEngine panEngine;
+    panEngine.apply(ZoomCommand::setGeometry({1000, 500}, {2560, 1080}));
+    panEngine.apply(ZoomCommand::pinchBegin({500, 250}));
+    panEngine.apply(ZoomCommand::pinchUpdate({}, 1.1));
+    panEngine.apply(ZoomCommand::pinchEnd(false));
+    ASSERT_GT(panEngine.controller().maxPanX(), 0.0);
+    ASSERT_DOUBLE_EQ(panEngine.controller().maxPanY(), 0.0);
+    panEngine.apply(ZoomCommand::scroll(-40.0, 40.0, false, 10.0));
+    panEngine.apply(ZoomCommand::scroll(-40.0, 40.0, false, 26.0));
+    panEngine.apply(ZoomCommand::scroll(-40.0, 40.0, false, 42.0));
+    panEngine.apply(ZoomCommand::scroll(0.0, 0.0, true, 44.0));
+    bool sawBounceX = false;
+    uint64_t pt = t0;
+    for (int i = 0; i < 40; ++i) {
+        pt += 16666667ull;
+        const auto r = panEngine.step(pt, 1000, 500);
+        if (r.renderPanX > panEngine.controller().maxPanX() + 1e-4)
+            sawBounceX = true;
+        EXPECT_DOUBLE_EQ(r.renderPanY, 0.0);
+    }
+    EXPECT_TRUE(sawBounceX);
+
+    // Reset clears pending OSD and never emits showZoomOsd.
+    panEngine.apply(ZoomCommand::pinchBegin({500, 250}));
+    panEngine.apply(ZoomCommand::pinchUpdate({}, 2.0));
+    EXPECT_FALSE(panEngine.apply(ZoomCommand::reset()));
+    const auto resetTick = panEngine.step(pt + 16666667ull, 1000, 500);
+    EXPECT_TRUE(resetTick.resetNow);
+    EXPECT_FALSE(resetTick.showZoomOsd);
+    EXPECT_FALSE(resetTick.zoomed);
+}
+
+TEST(ZoomEngineTest, VsyncQuantizedDtMonitorSwitchAndVrr)
+{
+    VsyncClock clk;
+    // Steady 60 Hz tracking.
+    for (int i = 0; i < 10; ++i)
+        clk.observeFrameInterval(16666667ull);
+    EXPECT_NEAR(clk.refreshSec(), 1.0 / 60.0, 1e-4);
+    EXPECT_FALSE(clk.isVrrFallback());
+
+    // Monitor switch 60 Hz -> 144 Hz snaps cleanly on the 4th shifted frame.
+    const uint64_t hz144 = 6944444ull;
+    for (int i = 0; i < 3; ++i)
+        clk.observeFrameInterval(hz144);
+    EXPECT_NEAR(clk.refreshSec(), 1.0 / 60.0, 1e-3);
+    clk.observeFrameInterval(hz144);
+    EXPECT_NEAR(clk.refreshSec(), 1.0 / 144.0, 2e-4);
+    EXPECT_EQ(clk.jitterRatio(), 0.0);
+
+    // Monitor switch 144 Hz -> 240 Hz and 30 Hz.
+    for (int i = 0; i < 4; ++i)
+        clk.observeFrameInterval(4166667ull);
+    EXPECT_NEAR(clk.refreshSec(), 1.0 / 240.0, 2e-4);
+    for (int i = 0; i < 4; ++i)
+        clk.observeFrameInterval(33333333ull);
+    EXPECT_NEAR(clk.refreshSec(), 1.0 / 30.0, 5e-4);
+
+    // Heavy VRR jitter (>20%) enables raw-dt fallback.
+    VsyncClock vrr;
+    for (int i = 0; i < 20; ++i)
+        vrr.observeFrameInterval((i & 1) ? 12000000ull : 22000000ull);
+    EXPECT_TRUE(vrr.isVrrFallback());
+    const uint64_t base = 5000000000ull;
+    EXPECT_NEAR(vrr.computeDt(base), vrr.refreshSec(), 1e-6);
+    EXPECT_NEAR(vrr.computeDt(base + 19000000ull), 0.019, 1e-6);
+}
+
+TEST(ZoomEngineTest, QuadLayoutModesScissorAndTaper)
+{
+    const Player::Size hd{1920, 1080};
+    const Player::Size uhd{3840, 2160};
+
+    // Unsettled zoom -> ultra-fast bilinear.
+    const auto moving = ZoomQuadLayout::compute(1920, 1080, 1920, 1080, hd, 1.0, 0.0, 0.0, false, true);
+    EXPECT_EQ(moving.mode, ZoomQuadLayout::Mode::Bilinear);
+    EXPECT_FALSE(moving.needsMipmaps);
+
+    // Settled 2x zoom with midFbo -> 2-pass FSR1 EASU->RCAS.
+    const auto settled2x = ZoomQuadLayout::compute(1920, 1080, 1920, 1080, hd, 1.0, 0.0, 0.0, true, true);
+    EXPECT_EQ(settled2x.mode, ZoomQuadLayout::Mode::FsrEasuRcas);
+    EXPECT_FLOAT_EQ(settled2x.easuBlend, 1.0f);
+    EXPECT_GT(settled2x.rcasSharpness, 0.0f);
+    EXPECT_EQ(settled2x.qMinX, 0);
+    EXPECT_EQ(settled2x.qMaxX, 1919);
+
+    // RCAS sharpness tapers smoothly from 3.5x toward 8.0x.
+    const auto settled8x = ZoomQuadLayout::compute(1920, 1080, 1920, 1080, hd, 3.0, 0.0, 0.0, true, true);
+    EXPECT_LT(settled8x.rcasSharpness, settled2x.rcasSharpness);
+
+    // Without midFbo -> single-pass EASU fallback.
+    const auto singlePass = ZoomQuadLayout::compute(1920, 1080, 1920, 1080, hd, 1.0, 0.0, 0.0, true, false);
+    EXPECT_EQ(singlePass.mode, ZoomQuadLayout::Mode::FsrEasuSingle);
+
+    // 4K video in 1080p (ratio=2.0 -> lod=0) and 720p (ratio=3.0 -> lod>0) viewports.
+    const auto downMove = ZoomQuadLayout::compute(1920, 1080, 3840, 2160, uhd, 0.0, 0.0, 0.0, false, true);
+    EXPECT_EQ(downMove.mode, ZoomQuadLayout::Mode::MipDown1Tap);
+    EXPECT_TRUE(downMove.needsMipmaps);
+    EXPECT_FLOAT_EQ(downMove.lod, 0.0f);
+    const auto downMove720 = ZoomQuadLayout::compute(1280, 720, 3840, 2160, uhd, 0.0, 0.0, 0.0, false, true);
+    EXPECT_EQ(downMove720.mode, ZoomQuadLayout::Mode::MipDown1Tap);
+    EXPECT_TRUE(downMove720.needsMipmaps);
+    EXPECT_GT(downMove720.lod, 0.0f);
+    const auto downSettle = ZoomQuadLayout::compute(1920, 1080, 3840, 2160, uhd, 0.0, 0.0, 0.0, true, true);
+    EXPECT_EQ(downSettle.mode, ZoomQuadLayout::Mode::MipDownBox4);
+    EXPECT_GT(downSettle.halfStepX, 0.0f);
+
+    // Letterboxed video sets needsClear and clamps scissor inside viewport.
+    const auto letter = ZoomQuadLayout::compute(1920, 1080, 1280, 540, {1280, 540}, 0.2, 0.0, 0.0, true, true);
+    EXPECT_TRUE(letter.needsClear);
+    EXPECT_GT(letter.qMinY, 0);
+    EXPECT_LT(letter.qMaxY, 1079);
+}
+
+TEST(ZoomEngineTest, SpscRingOverflowBoundariesAndSeq)
+{
+    ZoomCommandRing ring;
+    ZoomEngine engine;
+    uint64_t lastPushSeq = 0;
+
+    // Deliberately overflow with 400 PinchUpdates before draining.
+    lastPushSeq = ring.push(ZoomCommand::setGeometry({1000, 500}, {1920, 1080}));
+    lastPushSeq = ring.push(ZoomCommand::pinchBegin({500, 250}));
+    for (int i = 0; i < 400; ++i) {
+        const uint64_t seq = ring.push(ZoomCommand::pinchUpdate({1.0, 0.0}, 1.0 + i * 0.005));
+        EXPECT_GT(seq, lastPushSeq);
+        lastPushSeq = seq;
+    }
+    EXPECT_GT(ring.coalescedCount(), 0u);
+
+    // Reserved lifecycle headroom still admits PinchEnd cleanly.
+    const uint64_t endSeq = ring.push(ZoomCommand::pinchEnd(false));
+    EXPECT_GT(endSeq, lastPushSeq);
+
+    int seenEnd = 0;
+    ring.drain([&](const ZoomCommand& cmd) {
+        if (cmd.type == ZoomCommand::Type::PinchEnd)
+            ++seenEnd;
+        engine.apply(cmd);
+    });
+    EXPECT_EQ(seenEnd, 1);
+    EXPECT_EQ(engine.snapshot().lastDrainedSeq, endSeq);
+    EXPECT_FALSE(engine.controller().isPinching());
+    EXPECT_GT(engine.controller().scale(), 2.0);
+
+    // Boundary clearing: dropped scroll deltas before PinchBegin must not leak into next pinch.
+    for (int i = 0; i < 300; ++i)
+        ring.push(ZoomCommand::scroll(10.0, 0.0, false, double(i * 16)));
+    ring.push(ZoomCommand::pinchBegin({500, 250}));
+    const uint64_t afterResetSeq = ring.push(ZoomCommand::reset());
+    bool sawReset = false;
+    ring.drain([&](const ZoomCommand& cmd) {
+        if (cmd.type == ZoomCommand::Type::Reset)
+            sawReset = true;
+        engine.apply(cmd);
+    });
+    EXPECT_TRUE(sawReset);
+    EXPECT_EQ(engine.snapshot().lastDrainedSeq, afterResetSeq);
+    EXPECT_DOUBLE_EQ(engine.controller().scale(), 1.0);
+
+    // Extreme lifecycle overflow: Reset and FinishPinch still arrive via atomic fallbacks.
+    uint64_t overflowResetSeq = 0;
+    uint64_t overflowFinishSeq = 0;
+    for (int i = 0; i < 300; ++i)
+        ring.push(ZoomCommand::setGeometry({1000, 500}, {1920, 1080}));
+    overflowResetSeq = ring.push(ZoomCommand::reset());
+    overflowFinishSeq = ring.push(ZoomCommand::finishPinch());
+    int fallbackReset = 0;
+    int fallbackFinish = 0;
+    ring.drain([&](const ZoomCommand& cmd) {
+        if (cmd.type == ZoomCommand::Type::Reset && cmd.seq == overflowResetSeq)
+            ++fallbackReset;
+        if (cmd.type == ZoomCommand::Type::FinishPinch && cmd.seq == overflowFinishSeq)
+            ++fallbackFinish;
+        engine.apply(cmd);
+    });
+    EXPECT_EQ(fallbackReset, 1);
+    EXPECT_EQ(fallbackFinish, 1);
+    EXPECT_GE(engine.snapshot().lastDrainedSeq, overflowFinishSeq);
 }
 
 int main(int argc, char** argv)

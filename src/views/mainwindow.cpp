@@ -6,10 +6,10 @@
 #include "dialogs.h"
 #include "pages.h"
 #include "sidepanel.h"
-#include "touchpadzoom.h"
 #include "urls.h"
 #include "videoview.h"
 #include "widgets.h"
+#include "zoomengine.h"
 
 #include "base/i18n.h"
 #include "base/locale.h"
@@ -186,6 +186,7 @@ public:
         : m_owner(owner)
     {
         video = addChild<VideoView>(owner);
+        video->onZoomOsd = [this](int tenths) { m_owner.showOsd(zoomText(tenths / 10.0)); };
         shade = addChild<TopShade>();
         empty = addChild<EmptyPage>(owner);
         error = addChild<ErrorPage>(owner);
@@ -205,29 +206,26 @@ public:
 
     void updateVideoGeometry()
     {
-        if (m_zoom.isZoomed())
-            syncZoomFromSurface();
-        const bool wasCoasting = m_zoom.isCoasting();
-        m_zoom.stopCoast();
-        if (m_zoom.setGeometry(localRect().size(), m_owner.player().videoSize()) || wasCoasting)
-            pushZoom(false);
+        video->postZoomCommand(ZoomCommand::setGeometry(localRect().size(), m_owner.player().videoSize()));
     }
 
     void resetVideoZoom()
     {
-        video->resetTransform();
-        m_zoom.reset();
+        m_pinchActive = false;
+        m_scrollActive = false;
+        m_sentPinchEndSeq = video->postZoomCommand(ZoomCommand::reset());
     }
 
     void finishVideoPinch()
     {
-        const bool wasActive = m_zoom.isPinching() || m_zoom.isScrolling();
-        m_zoom.finishPinch();
-        if (wasActive)
-            pushZoom(false);
+        if (!m_pinchActive && !m_scrollActive)
+            return;
+        m_pinchActive = false;
+        m_scrollActive = false;
+        m_sentPinchEndSeq = video->postZoomCommand(ZoomCommand::finishPinch());
     }
 
-    bool isVideoZoomed() const { return m_zoom.isZoomed(); }
+    bool isVideoZoomed() const { return video->zoomSnapshot().zoomed; }
 
     bool acceptsPointer() const override { return true; }
     CursorShape cursorShape() const override
@@ -406,22 +404,25 @@ protected:
     bool gesture(const GestureEvent& event) override
     {
         if (event.type == GestureEvent::Type::PinchBegin) {
-            if (!isOverVideoArea(m_lastHover))
+            if (m_pinchActive || !isOverVideoArea(m_lastHover))
                 return false;
-            if (m_zoom.isZoomed())
-                syncZoomFromSurface();
-            const bool wasCoasting = m_zoom.isCoasting();
-            const bool consumed = m_zoom.handleGesture(event, m_lastHover).consumed;
-            if (consumed && wasCoasting)
-                pushZoom(false);
-            return consumed;
+            m_pinchActive = true;
+            m_scrollActive = false;
+            video->postZoomCommand(ZoomCommand::pinchBegin(m_lastHover));
+            return true;
         }
-        if (!m_zoom.isPinching())
+        if (!m_pinchActive)
             return false;
-        const TouchpadZoom::Outcome out = m_zoom.handleGesture(event, m_lastHover);
-        if (out.changed || out.showZoomOsd)
-            pushZoom(out.showZoomOsd);
-        return out.consumed;
+        if (event.type == GestureEvent::Type::PinchUpdate) {
+            video->postZoomCommand(ZoomCommand::pinchUpdate(event.delta, event.scale));
+            return true;
+        }
+        if (event.type == GestureEvent::Type::PinchEnd) {
+            m_pinchActive = false;
+            m_sentPinchEndSeq = video->postZoomCommand(ZoomCommand::pinchEnd(event.cancelled));
+            return true;
+        }
+        return false;
     }
 
     bool scroll(const ScrollEvent& event) override
@@ -432,15 +433,17 @@ protected:
         // At 1× it is consumed as a no-op so it can never accidentally seek or change volume.
         const bool touchpad = event.precise || (event.value120X == 0 && event.value120Y == 0);
         if (touchpad) {
-            const bool shouldRoute = m_zoom.isZoomed()
-                    && (isOverVideoArea(m_lastHover) || m_zoom.isScrolling()
-                        || (event.stop && m_zoom.isCoasting()));
-            if (shouldRoute) {
-                syncZoomFromSurface();
-                const double tMs = event.time > 0 ? double(event.time) : monotonicMs();
-                const TouchpadZoom::Outcome out = m_zoom.handleScroll(event, tMs);
-                if (out.changed || (event.stop && m_zoom.isCoasting()))
-                    pushZoom(false);
+            const ZoomSnapshot snap = video->zoomSnapshot();
+            const bool mayBeZoomed = snap.zoomed || snap.coasting || m_pinchActive || m_scrollActive
+                    || (snap.lastDrainedSeq < m_sentPinchEndSeq);
+            if (mayBeZoomed) {
+                const bool shouldRoute = isOverVideoArea(m_lastHover) || m_scrollActive
+                        || (event.stop && snap.coasting);
+                if (shouldRoute) {
+                    const double tMs = event.time > 0 ? double(event.time) : monotonicMs();
+                    m_scrollActive = !event.stop && !m_pinchActive;
+                    video->postZoomCommand(ZoomCommand::scroll(event.deltaX, event.deltaY, event.stop, tMs));
+                }
             }
             return true;
         }
@@ -474,26 +477,6 @@ private:
         return true;
     }
 
-    void syncZoomFromSurface()
-    {
-        TouchpadZoom::Coast coast;
-        if (video->takeCoast(coast))
-            m_zoom.applyCoastState(coast);
-    }
-
-    void pushZoom(bool showZoomOsd)
-    {
-        if (video->usesSurface())
-            video->setTransform(m_zoom.zoomLog2(), m_zoom.visualZoomLog2(), m_zoom.panX(), m_zoom.panY(),
-                                m_zoom.visualPanX(), m_zoom.visualPanY(),
-                                m_zoom.isPinching(), m_zoom.isScrolling(), m_owner.player().videoSize(),
-                                m_zoom.coastState());
-        else
-            m_owner.player().setVideoTransform(m_zoom.zoomLog2(), m_zoom.panX(), m_zoom.panY());
-        if (showZoomOsd)
-            m_owner.showOsd(zoomText(m_zoom.scale()));
-    }
-
     MainWindow& m_owner;
     PointF m_lastHover{-1, -1};
     PointF m_pressPosition;
@@ -505,7 +488,9 @@ private:
     double m_wheelVolume = 0;
     double m_lastLayoutW = -1.0;
     double m_lastLayoutH = -1.0;
-    TouchpadZoom m_zoom;
+    bool m_pinchActive = false;
+    bool m_scrollActive = false;
+    uint64_t m_sentPinchEndSeq = 0;
 };
 
 MainWindow::MainWindow(::Application& application)
