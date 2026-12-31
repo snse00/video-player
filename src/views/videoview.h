@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "touchpadzoom.h"
+
 #include "base/signal.h"
 #include "base/weak_ptr.h"
 #include "ui/view.h"
@@ -36,6 +38,12 @@ public:
 
     bool isValid() const;
     void setGeometry(const cutefish::ui::RectF& rect);
+    void setTransform(double zoomLog2, double visualZoomLog2, double panX, double panY,
+                      double visualPanX, double visualPanY,
+                      bool pinching, bool scrolling, Player::Size videoSize,
+                      const TouchpadZoom::Coast& coast);
+    bool takeCoast(TouchpadZoom::Coast& out);
+    void resetTransform();
 
     // On the window's loop: the thread could not set up mpv's OpenGL output.
     std::function<void()> onFailed;
@@ -55,6 +63,19 @@ private:
     std::condition_variable m_wake;
     bool m_stopping = false;
     bool m_dirty = true;
+    bool m_resetPending = false;
+    bool m_pinching = false;
+    bool m_scrolling = false;
+    bool m_hasCoast = false;
+    std::atomic<bool> m_hasCoastAtomic = false;
+    double m_zoomLog2 = 0.0;
+    double m_visualZoomLog2 = 0.0;
+    double m_panX = 0.0;
+    double m_panY = 0.0;
+    double m_visualPanX = 0.0;
+    double m_visualPanY = 0.0;
+    Player::Size m_videoSize;
+    TouchpadZoom::Coast m_coast;
     std::atomic<bool> m_contextReady = false;
     // Taken on the window's loop for the thread to hand back.
     cutefish::base::WeakPtr<VideoSurface> m_selfWeak;
@@ -74,6 +95,13 @@ public:
     bool usesSurface() const { return m_surface != nullptr; }
     // The output, to outlive the window it shows in.
     std::unique_ptr<VideoSurface> takeSurface();
+    void setTransform(double zoomLog2, double visualZoomLog2, double panX, double panY,
+                      double visualPanX, double visualPanY,
+                      bool pinching, bool scrolling, Player::Size videoSize,
+                      const TouchpadZoom::Coast& coast);
+    bool takeCoast(TouchpadZoom::Coast& out);
+    void resetTransform();
+    bool isZoomed() const { return m_zoomed; }
 
 protected:
     void layout() override;
@@ -87,4 +115,5 @@ private:
     std::unique_ptr<VideoSurface> m_surface;
     std::unique_ptr<SoftwareVideo> m_software;
     cutefish::base::Subscription m_frames;
+    bool m_zoomed = false;
 };

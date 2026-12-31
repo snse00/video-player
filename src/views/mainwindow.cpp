@@ -6,6 +6,7 @@
 #include "dialogs.h"
 #include "pages.h"
 #include "sidepanel.h"
+#include "touchpadzoom.h"
 #include "urls.h"
 #include "videoview.h"
 #include "widgets.h"
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <numbers>
@@ -37,6 +39,18 @@ using cutefish::i18n::tr;
 
 static constexpr auto kDoubleClickInterval = 400ms;
 static constexpr double kStartDragDistance = 10;
+
+static std::string zoomText(double scale)
+{
+    return base::Locale::system().toString(scale, 1) + "×";
+}
+
+static double monotonicMs()
+{
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) * 1e-6;
+}
 static const char* const kMediaPatterns =
         "*.mp4 *.m4v *.mkv *.webm *.avi *.mov *.wmv *.flv *.mpg *.mpeg *.ts *.m2ts *.mts *.ogv *.3gp *.vob *.rm "
         "*.rmvb *.asf *.divx *.f4v *.mp3 *.flac *.ogg *.oga *.opus *.m4a *.aac *.wav *.wma *.ape *.wv *.mka *.m3u "
@@ -187,15 +201,33 @@ public:
         setTracksHover(true);
         m_singleClick.setSingleShot(true);
         m_singleClick.onTimeout = [this] { m_owner.togglePause(true); };
-        m_seekFlush.setSingleShot(true);
-        m_seekFlush.onTimeout = [this] {
-            const double seconds = std::round(m_pendingSeek);
-            if (seconds != 0) {
-                m_pendingSeek -= seconds;
-                m_owner.seekBy(seconds);
-            }
-        };
     }
+
+    void updateVideoGeometry()
+    {
+        if (m_zoom.isZoomed())
+            syncZoomFromSurface();
+        const bool wasCoasting = m_zoom.isCoasting();
+        m_zoom.stopCoast();
+        if (m_zoom.setGeometry(localRect().size(), m_owner.player().videoSize()) || wasCoasting)
+            pushZoom(false);
+    }
+
+    void resetVideoZoom()
+    {
+        video->resetTransform();
+        m_zoom.reset();
+    }
+
+    void finishVideoPinch()
+    {
+        const bool wasActive = m_zoom.isPinching() || m_zoom.isScrolling();
+        m_zoom.finishPinch();
+        if (wasActive)
+            pushZoom(false);
+    }
+
+    bool isVideoZoomed() const { return m_zoom.isZoomed(); }
 
     bool acceptsPointer() const override { return true; }
     CursorShape cursorShape() const override
@@ -244,7 +276,11 @@ protected:
     {
         const double width = geometry().width;
         const double height = geometry().height;
-        video->setGeometry(localRect());
+        const bool sizeChanged = width != m_lastLayoutW || height != m_lastLayoutH;
+        m_lastLayoutW = width;
+        m_lastLayoutH = height;
+        if (sizeChanged)
+            video->setGeometry(localRect());
         shade->setGeometry({0, 0, width, 96});
         empty->setGeometry({0, kHeaderHeight, width, std::max(0.0, height - kHeaderHeight)});
         error->setGeometry(localRect());
@@ -256,8 +292,11 @@ protected:
         controls->setGeometry(controlsRect());
         dropOverlay->setGeometry(localRect().adjusted(8, 8, -8, -8));
         header->setGeometry({0, 0, width, kHeaderHeight});
-        m_owner.player().setViewHeight(height);
-        m_owner.updateGlass();
+        if (sizeChanged) {
+            m_owner.player().setViewHeight(height);
+            updateVideoGeometry();
+            m_owner.updateGlass();
+        }
         if (m_owner.m_launchFitPending)
             m_owner.fitToLaunch();
     }
@@ -364,33 +403,97 @@ protected:
         return CopyAction;
     }
 
-    // Up and down change the volume; sideways, as a touchpad swipes, seeks.
+    bool gesture(const GestureEvent& event) override
+    {
+        if (event.type == GestureEvent::Type::PinchBegin) {
+            if (!isOverVideoArea(m_lastHover))
+                return false;
+            if (m_zoom.isZoomed())
+                syncZoomFromSurface();
+            const bool wasCoasting = m_zoom.isCoasting();
+            const bool consumed = m_zoom.handleGesture(event, m_lastHover).consumed;
+            if (consumed && wasCoasting)
+                pushZoom(false);
+            return consumed;
+        }
+        if (!m_zoom.isPinching())
+            return false;
+        const TouchpadZoom::Outcome out = m_zoom.handleGesture(event, m_lastHover);
+        if (out.changed || out.showZoomOsd)
+            pushZoom(out.showZoomOsd);
+        return out.consumed;
+    }
+
     bool scroll(const ScrollEvent& event) override
     {
         if (!m_owner.hasMedia())
             return false;
-        // Angle delta (positive away from the user) and pixel delta.
-        const double angleX = event.value120X != 0 ? -event.value120X : -event.deltaX * 8 / 3;
-        const double angleY = event.value120Y != 0 ? -event.value120Y : -event.deltaY * 8 / 3;
-        const double pixelX = event.precise ? -event.deltaX : 0;
-        if (std::abs(angleX) > std::abs(angleY)) {
-            const double delta = pixelX != 0 ? pixelX / 8 : angleX / 24;
-            m_pendingSeek -= delta;
-            if (!m_seekFlush.isActive())
-                m_seekFlush.start(80ms);
-        } else {
-            m_wheelVolume += angleY / 120 * 5;
+        // Touchpad two-finger scroll is reserved exclusively for panning a zoomed video.
+        // At 1× it is consumed as a no-op so it can never accidentally seek or change volume.
+        const bool touchpad = event.precise || (event.value120X == 0 && event.value120Y == 0);
+        if (touchpad) {
+            const bool shouldRoute = m_zoom.isZoomed()
+                    && (isOverVideoArea(m_lastHover) || m_zoom.isScrolling()
+                        || (event.stop && m_zoom.isCoasting()));
+            if (shouldRoute) {
+                syncZoomFromSurface();
+                const double tMs = event.time > 0 ? double(event.time) : monotonicMs();
+                const TouchpadZoom::Outcome out = m_zoom.handleScroll(event, tMs);
+                if (out.changed || (event.stop && m_zoom.isCoasting()))
+                    pushZoom(false);
+            }
+            return true;
+        }
+        // Discrete vertical mouse wheel keeps volume control; horizontal scroll-seek is removed.
+        if (event.value120Y != 0) {
+            m_wheelVolume += -event.value120Y / 120.0 * 5.0;
             const int step = int(std::trunc(m_wheelVolume));
             if (step != 0) {
                 m_wheelVolume -= step;
                 const int volume = m_owner.player().volume();
                 m_owner.setVolume(std::clamp(volume + step, 0, std::max(100, volume)));
             }
+            return true;
         }
-        return true;
+        return false;
     }
 
 private:
+    bool isOverVideoArea(PointF point) const
+    {
+        if (!m_owner.hasMedia() || !m_owner.m_errorMessage.empty()
+            || !m_owner.player().hasVideo() || m_owner.player().videoSize().isEmpty()) {
+            return false;
+        }
+        if (header->isVisible() && header->geometry().contains(point))
+            return false;
+        if (controls->isVisible() && controls->geometry().contains(point))
+            return false;
+        if (side->isVisible() && side->geometry().contains(point))
+            return false;
+        return true;
+    }
+
+    void syncZoomFromSurface()
+    {
+        TouchpadZoom::Coast coast;
+        if (video->takeCoast(coast))
+            m_zoom.applyCoastState(coast);
+    }
+
+    void pushZoom(bool showZoomOsd)
+    {
+        if (video->usesSurface())
+            video->setTransform(m_zoom.zoomLog2(), m_zoom.visualZoomLog2(), m_zoom.panX(), m_zoom.panY(),
+                                m_zoom.visualPanX(), m_zoom.visualPanY(),
+                                m_zoom.isPinching(), m_zoom.isScrolling(), m_owner.player().videoSize(),
+                                m_zoom.coastState());
+        else
+            m_owner.player().setVideoTransform(m_zoom.zoomLog2(), m_zoom.panX(), m_zoom.panY());
+        if (showZoomOsd)
+            m_owner.showOsd(zoomText(m_zoom.scale()));
+    }
+
     MainWindow& m_owner;
     PointF m_lastHover{-1, -1};
     PointF m_pressPosition;
@@ -399,9 +502,10 @@ private:
     bool m_dragged = false;
     bool m_doubleClicked = false;
     base::Timer m_singleClick;
-    base::Timer m_seekFlush;
-    double m_pendingSeek = 0;
     double m_wheelVolume = 0;
+    double m_lastLayoutW = -1.0;
+    double m_lastLayoutH = -1.0;
+    TouchpadZoom m_zoom;
 };
 
 MainWindow::MainWindow(::Application& application)
@@ -460,10 +564,16 @@ MainWindow::MainWindow(::Application& application)
         m_root->header->setCloseVisible(!fullScreen);
         stateChanged.emit();
     };
-    m_window.onInteractiveResizeChanged = [this] { m_player.setResizing(m_window.isInteractivelyResized()); };
+    m_window.onInteractiveResizeChanged = [this] {
+        const bool resizing = m_window.isInteractivelyResized();
+        if (!resizing || !m_root->isVideoZoomed())
+            m_player.setResizing(resizing);
+    };
     m_window.onActiveChanged = [this] {
-        if (!m_window.isActive())
+        if (!m_window.isActive()) {
             m_pointerActive = false;
+            m_root->finishVideoPinch();
+        }
         m_root->content->title->setColor(m_window.isActive() ? white() : white(0.6));
         updateChrome();
     };
@@ -1252,6 +1362,7 @@ void MainWindow::onPlayerChanged(Player::Property property)
         m_app.thumbnailer().setDuration(m_player.duration());
         break;
     case P::VideoSize:
+        m_root->updateVideoGeometry();
         fitToVideo();
         break;
     case P::Tracks:
@@ -1301,6 +1412,7 @@ void MainWindow::loadCurrent()
         return;
     }
     saveResume();
+    m_root->resetVideoZoom();
     m_errorMessage.clear();
     if (url.empty()) {
         m_player.stop();
@@ -1580,7 +1692,8 @@ void MainWindow::fitToLaunch()
 {
     if (!m_launchFitPending)
         return;
-    if (m_window.frameStatistics().presented > 0) {
+    if (m_window.frameStatistics().presented > 0 || isFullScreen() || m_window.states().maximized
+        || m_window.states().tiled) {
         m_launchFitPending = false;
         return;
     }
@@ -1595,7 +1708,7 @@ void MainWindow::fitToVideo()
     if (!m_fitPending || video.isEmpty())
         return;
     m_fitPending = false;
-    if (isFullScreen() || m_window.states().maximized || !m_player.hasVideo())
+    if (isFullScreen() || m_window.states().maximized || m_window.states().tiled || !m_player.hasVideo())
         return;
     const SizeF size = fittedSize(video);
     if (size.width != m_window.size().width || size.height != m_window.size().height)

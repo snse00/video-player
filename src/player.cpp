@@ -97,6 +97,13 @@ bool Player::ensurePlayer()
     // Chroma upscaled with the default lanczos is about half the GPU time of
     // a 4K picture, enough to drop frames until the GPU clocks up.
     setOption("cscale", "bilinear");
+    // Slightly expanded cache avoids 4K remux starvation while staying well
+    // below stock mpv's 150 MiB / 50 MiB / 3,600,000 s / 8-thread footprint.
+    setOption("fbo-format", "rgb10_a2");
+    setOption("demuxer-max-bytes", int64_t(96) * 1024 * 1024);
+    setOption("demuxer-max-back-bytes", int64_t(24) * 1024 * 1024);
+    setOption("cache-secs", 45);
+    setOption("vd-lavc-threads", 4);
     // Playback stops on the last frame; the playlist decides what comes next.
     setOption("keep-open", "yes");
     // Frames reach the video output at their display time instead of 50 ms
@@ -296,6 +303,7 @@ void Player::processEvents()
             break;
         case MPV_EVENT_FILE_LOADED:
             m_loaded = true;
+            m_videoSizeDirty = true;
             changed.emit(Property::Loaded);
             // A file reopened after a lost picture is not news to the window.
             if (!weak)
@@ -349,6 +357,10 @@ void Player::processEvents()
             break;
         }
     }
+    if (weak && m_videoSizeDirty) {
+        m_videoSizeDirty = false;
+        updateChromaScaler();
+    }
 }
 
 template<typename T>
@@ -396,8 +408,10 @@ void Player::handlePropertyChange(const mpv_event_property* property)
     } else if (name == "media-title") {
         update(m_mediaTitle, asString(), Property::MediaTitle);
     } else if (name == "dwidth") {
+        m_videoSizeDirty = true;
         update(m_videoSize, Size{asInt(), m_videoSize.height}, Property::VideoSize);
     } else if (name == "dheight") {
+        m_videoSizeDirty = true;
         update(m_videoSize, Size{m_videoSize.width, asInt()}, Property::VideoSize);
     } else if (name == "track-list") {
         m_trackList = asNode();
@@ -526,6 +540,22 @@ void Player::setLoopFile(bool loop)
     setMpvProperty("loop-file", loop ? "inf" : "no");
 }
 
+void Player::setVideoTransform(double zoomLog2, double panX, double panY)
+{
+    if (m_videoZoom != zoomLog2) {
+        m_videoZoom = zoomLog2;
+        setMpvProperty("video-zoom", zoomLog2);
+    }
+    if (m_videoPanX != panX) {
+        m_videoPanX = panX;
+        setMpvProperty("video-pan-x", panX);
+    }
+    if (m_videoPanY != panY) {
+        m_videoPanY = panY;
+        setMpvProperty("video-pan-y", panY);
+    }
+}
+
 void Player::relabelTracks()
 {
     tracks::Split split = tracks::split(m_trackList);
@@ -603,6 +633,18 @@ void Player::resetMedia()
     setMpvProperty("speed", 1.0);
     setMpvProperty("sub-delay", 0.0);
     setMpvProperty("video-rotate", 0);
+    if (m_videoZoom != 0.0) {
+        m_videoZoom = 0.0;
+        setMpvProperty("video-zoom", 0.0);
+    }
+    if (m_videoPanX != 0.0) {
+        m_videoPanX = 0.0;
+        setMpvProperty("video-pan-x", 0.0);
+    }
+    if (m_videoPanY != 0.0) {
+        m_videoPanY = 0.0;
+        setMpvProperty("video-pan-y", 0.0);
+    }
 }
 
 void Player::seek(double seconds, bool exact)
@@ -699,4 +741,18 @@ void Player::applySubtitleMargin()
     // mpv's margin is in units of 1/720 of the window height; 22 is its default.
     const double margin = m_viewHeight > 0 ? m_subtitleInset / m_viewHeight * 720 : 0;
     setMpvProperty("sub-margin-y", int(std::lround(std::max(22.0, margin))));
+}
+
+void Player::updateChromaScaler()
+{
+    if (!m_handle->mpv || !m_loaded || m_videoSize.isEmpty())
+        return;
+    // Crisp Catmull-Rom chroma at <= 1440p; keep bilinear above 1440p to protect
+    // Vega 8 clock-up and 4K60 frame pacing.
+    const int64_t pixels = int64_t(m_videoSize.width) * int64_t(m_videoSize.height);
+    const char* wanted = pixels <= 2560LL * 1440LL ? "catmull_rom" : "bilinear";
+    if (m_currentCscale == wanted)
+        return;
+    m_currentCscale = wanted;
+    setMpvProperty("cscale", wanted);
 }

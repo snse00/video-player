@@ -126,6 +126,7 @@ public:
     void setRotation(int degrees);
     bool loopFile() const { return m_loopFile; }
     void setLoopFile(bool loop);
+    void setVideoTransform(double zoomLog2, double panX, double panY);
     const std::string& hardwareDecoder() const { return m_hardwareDecoder; }
     // mpv's video output is up and drawing.
     bool videoActive() const { return m_videoActive; }
@@ -182,6 +183,7 @@ private:
     void setMpvProperty(const char* name, const MpvNode& value);
     void resetMedia();
     void applySubtitleMargin();
+    void updateChromaScaler();
     template<typename T>
     void update(T& field, const T& value, Property property);
 
@@ -228,12 +230,17 @@ private:
     double m_subtitleInset = 0;
     double m_viewHeight = 0;
     bool m_resizing = false;
+    bool m_videoSizeDirty = false;
+    std::string m_currentCscale = "bilinear";
     // mpv's scaling options as it started, for after a resize.
     std::vector<std::pair<std::string, MpvNode>> m_scaling;
     std::vector<Chapter> m_chapters;
     int m_chapter = -1;
     int m_rotation = 0;
     bool m_loopFile = false;
+    double m_videoZoom = 0.0;
+    double m_videoPanX = 0.0;
+    double m_videoPanY = 0.0;
     std::string m_hardwareDecoder;
     bool m_videoActive = false;
 

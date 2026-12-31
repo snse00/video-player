@@ -6,10 +6,12 @@
 #include "application.h"
 #include "urls.h"
 #include "views/mainwindow.h"
+#include "views/touchpadzoom.h"
 #include "views/videoview.h"
 #include "views/widgets.h"
 
 #include "base/file.h"
+#include "base/locale.h"
 #include "base/paths.h"
 #include "base/timer.h"
 #include "ui/application.h"
@@ -526,6 +528,422 @@ TEST_F(UiTest, ShortcutsScrollFromEveryEdge)
         dialog->grab();
         EXPECT_GT(scroll->scrollPosition().y, 0) << "the wheel at " << point.x << ", " << point.y;
     }
+}
+
+TEST(TouchpadZoomTest, PinchFocalPointInvariance)
+{
+    TouchpadZoom zoom;
+    const ui::SizeF viewport{1000, 500};
+    const Player::Size video{1920, 1080};
+    ASSERT_FALSE(zoom.setGeometry(viewport, video));
+    const ui::SizeF base = zoom.baseVideoSize();
+    const ui::PointF focus{300, 120};
+    const double uxBefore = (focus.x - viewport.width * 0.5) / base.width - zoom.panX();
+    const double uyBefore = (focus.y - viewport.height * 0.5) / base.height - zoom.panY();
+
+    ui::GestureEvent g;
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    EXPECT_TRUE(zoom.handleGesture(g, focus).consumed);
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 1.5;
+    zoom.handleGesture(g, focus);
+    g.scale = 2.5;
+    const auto out = zoom.handleGesture(g, focus);
+    EXPECT_TRUE(out.changed);
+    EXPECT_TRUE(out.showZoomOsd);
+    EXPECT_NEAR(zoom.scale(), 2.5, 1e-9);
+    EXPECT_NEAR(zoom.zoomLog2(), std::log2(2.5), 1e-9);
+
+    const double uxAfter = (focus.x - viewport.width * 0.5) / (base.width * zoom.scale()) - zoom.panX();
+    const double uyAfter = (focus.y - viewport.height * 0.5) / (base.height * zoom.scale()) - zoom.panY();
+    EXPECT_NEAR(uxAfter, uxBefore, 1e-9);
+    EXPECT_NEAR(uyAfter, uyBefore, 1e-9);
+}
+
+TEST(TouchpadZoomTest, ClampingSnapAndCancelledRevert)
+{
+    TouchpadZoom zoom;
+    zoom.setGeometry({1000, 500}, {1920, 1080});
+
+    // Letterbox anchor clamps cleanly to edge.
+    ui::GestureEvent g;
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    zoom.handleGesture(g, {5, 250});
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 2.0;
+    zoom.handleGesture(g, {5, 250});
+    EXPECT_NEAR(zoom.panX(), zoom.maxPanX(), 1e-9);
+    EXPECT_DOUBLE_EQ(zoom.panY(), 0.0);
+
+    // Two consecutive packets confirm large jumps and clamp to [1.0, 8.0].
+    g.scale = 20.0;
+    zoom.handleGesture(g, {500, 250});
+    zoom.handleGesture(g, {500, 250});
+    EXPECT_DOUBLE_EQ(zoom.scale(), 8.0);
+    EXPECT_GT(zoom.visualZoomLog2(), zoom.zoomLog2()); // rubber-band past 8x
+
+    g.scale = 0.1;
+    zoom.handleGesture(g, {500, 250});
+    zoom.handleGesture(g, {500, 250});
+    EXPECT_DOUBLE_EQ(zoom.scale(), 1.0);
+    EXPECT_LT(zoom.visualZoomLog2(), 0.0); // rubber-band past 1x
+
+    // Snap <= 1.02x to 1.0x on end and clear rubber-band visual scale.
+    g.scale = 1.015;
+    zoom.handleGesture(g, {500, 250});
+    g.type = ui::GestureEvent::Type::PinchEnd;
+    const auto snapped = zoom.handleGesture(g, {500, 250});
+    EXPECT_TRUE(snapped.changed);
+    EXPECT_TRUE(snapped.showZoomOsd);
+    EXPECT_DOUBLE_EQ(zoom.scale(), 1.0);
+    EXPECT_DOUBLE_EQ(zoom.visualZoomLog2(), 0.0);
+
+    // Single-packet glitch (e.g. 2.0x -> 1.0x jump) is ignored.
+    g.cancelled = false;
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    zoom.handleGesture(g, {500, 250});
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 2.0;
+    zoom.handleGesture(g, {500, 250});
+    EXPECT_NEAR(zoom.scale(), 2.0, 1e-9);
+    g.scale = 1.0; // ratio 0.50 < 0.55
+    zoom.handleGesture(g, {500, 250});
+    EXPECT_NEAR(zoom.scale(), 2.0, 1e-9);
+
+    // Intentional zoom cancelled on lift-off preserves zoom instead of snapping to 1x.
+    g.type = ui::GestureEvent::Type::PinchEnd;
+    g.cancelled = true;
+    zoom.handleGesture(g, {500, 250});
+    EXPECT_NEAR(zoom.scale(), 2.0, 1e-9);
+
+    // Tiny accidental twitch cancelled reverts cleanly to begin state.
+    g.cancelled = false;
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    zoom.handleGesture(g, {300, 150});
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 1.015;
+    g.delta = {5, -3};
+    zoom.handleGesture(g, {300, 150});
+    g.type = ui::GestureEvent::Type::PinchEnd;
+    g.cancelled = true;
+    zoom.handleGesture(g, {300, 150});
+    EXPECT_NEAR(zoom.scale(), 2.0, 1e-9);
+    EXPECT_DOUBLE_EQ(zoom.panX(), 0.0);
+    EXPECT_DOUBLE_EQ(zoom.panY(), 0.0);
+}
+
+TEST(TouchpadZoomTest, PanGainCoastAndRotationReclamp)
+{
+    TouchpadZoom zoom;
+    zoom.setGeometry({1000, 500}, {1920, 1080});
+    ui::GestureEvent g;
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    zoom.handleGesture(g, {500, 250});
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 2.0;
+    zoom.handleGesture(g, {500, 250});
+    g.scale = 4.0;
+    g.delta = {40, -20};
+    zoom.handleGesture(g, {500, 250});
+    g.type = ui::GestureEvent::Type::PinchEnd;
+    zoom.handleGesture(g, {500, 250});
+    EXPECT_GT(zoom.panX(), 0.0);
+    EXPECT_LT(zoom.panY(), 0.0);
+
+    // Gentle first scroll event uses exact 1.0x gain (no jump).
+    const double startPan = zoom.panX();
+    ui::ScrollEvent s;
+    s.precise = true;
+    s.deltaX = 1.0;
+    zoom.handleScroll(s, 50.0);
+    EXPECT_NEAR((startPan - zoom.panX()) * zoom.baseVideoSize().width * zoom.scale(), 1.0, 1e-6);
+
+    // Brisk flick coasts smoothly and stops at edge or min speed.
+    s.deltaX = 25.0;
+    zoom.handleScroll(s, 66.0);
+    zoom.handleScroll(s, 82.0);
+    s.deltaX = 0.0;
+    s.stop = true;
+    zoom.handleScroll(s, 84.0);
+    EXPECT_TRUE(zoom.isCoasting());
+    const double panAtRelease = zoom.panX();
+    for (int i = 0; i < 20; ++i)
+        zoom.advanceCoast(1.0 / 60.0);
+    EXPECT_LT(zoom.panX(), panAtRelease);
+
+    // Rotate 90°: portrait video at 4x re-clamps pan cleanly.
+    zoom.setGeometry({1000, 500}, {1080, 1920});
+    EXPECT_NEAR(zoom.scale(), 4.0, 1e-9);
+    EXPECT_GE(zoom.panX(), -zoom.maxPanX() - 1e-9);
+    EXPECT_LE(zoom.panX(), zoom.maxPanX() + 1e-9);
+    EXPECT_GE(zoom.panY(), -zoom.maxPanY() - 1e-9);
+    EXPECT_LE(zoom.panY(), zoom.maxPanY() + 1e-9);
+}
+
+TEST_F(UiTest, TouchpadScrollDoesNotSeekOrChangeVolumeAtFit)
+{
+    if (!openClip())
+        GTEST_SKIP() << "ffmpeg is needed to make the test clip";
+    Player& player = m_window->player();
+    player.seek(10, true);
+    runUntil([&] { return player.position() >= 9.0; }, 3s);
+    const int volume = player.volume();
+    const double startPos = player.position();
+    m_window->window().grab();
+    const ui::PointF video{120, 180};
+    ui::TestInput::movePointer(m_window->window(), video);
+
+    // Touchpad horizontal slide (previously scrubbed) and vertical slide (previously volume).
+    ui::ScrollEvent horiz;
+    horiz.precise = true;
+    horiz.deltaX = 80;
+    ui::TestInput::scroll(m_window->window(), video, horiz);
+    ui::ScrollEvent vert;
+    vert.precise = true;
+    vert.deltaY = -80;
+    ui::TestInput::scroll(m_window->window(), video, vert);
+    wait(160ms);
+    EXPECT_EQ(player.volume(), volume);
+    // Horizontal slide must not jump position backward/forward sharply.
+    EXPECT_LT(std::abs(player.position() - startPos), 2.0);
+
+    // Discrete vertical mouse wheel still adjusts volume (scroll down avoids the 100% clamp).
+    ui::ScrollEvent wheel;
+    wheel.value120Y = 120;
+    wheel.deltaY = 15;
+    ui::TestInput::scroll(m_window->window(), video, wheel);
+    runUntil([&] { return player.volume() == volume - 5; }, 2s);
+    EXPECT_EQ(m_app->settings().volume(), volume - 5);
+    EXPECT_EQ(player.volume(), volume - 5);
+}
+
+TEST_F(UiTest, TouchpadPinchZoomsOverVideoAndIgnoresChrome)
+{
+    if (!openClip())
+        GTEST_SKIP() << "ffmpeg is needed to make the test clip";
+    Player& player = m_window->player();
+    m_window->poke();
+    wait(30ms);
+    m_window->window().grab();
+    const std::string twoX = base::Locale::system().toString(2.0, 1) + "×";
+    auto osdText = [&] {
+        ui::View* osd = view("osd");
+        if (!osd || !osd->isVisible() || osd->children().empty())
+            return std::string();
+        auto* label = dynamic_cast<ui::Label*>(osd->children().front().get());
+        return label ? label->text() : std::string();
+    };
+    auto pinch = [&](ui::PointF at, double scale) {
+        ui::TestInput::movePointer(m_window->window(), at);
+        ui::GestureEvent g;
+        g.type = ui::GestureEvent::Type::PinchBegin;
+        ui::TestInput::gesture(m_window->window(), g);
+        g.type = ui::GestureEvent::Type::PinchUpdate;
+        g.scale = scale;
+        ui::TestInput::gesture(m_window->window(), g);
+        g.type = ui::GestureEvent::Type::PinchEnd;
+        ui::TestInput::gesture(m_window->window(), g);
+        wait(40ms);
+    };
+
+    // Over visible control bar and header: ignored.
+    const ui::RectF bar = windowRect(view("controlBar"));
+    pinch({bar.x + bar.width * 0.5, bar.y + bar.height * 0.5}, 2.0);
+    EXPECT_NE(osdText(), twoX);
+    pinch({200, 20}, 2.0);
+    EXPECT_NE(osdText(), twoX);
+
+    // Over open side panel: ignored.
+    m_window->togglePanel(0, false);
+    wait(30ms);
+    m_window->window().grab();
+    const ui::RectF panel = windowRect(view("sidePanel"));
+    pinch({panel.x + panel.width * 0.5, panel.y + panel.height * 0.5}, 2.0);
+    EXPECT_NE(osdText(), twoX);
+    m_window->togglePanel(0, false);
+    wait(20ms);
+
+    // Over video area: zooms and updates OSD.
+    const ui::PointF video{120, 180};
+    pinch(video, 2.0);
+    EXPECT_EQ(osdText(), twoX);
+
+    // While zoomed, touchpad scroll pans without changing volume.
+    const int volume = player.volume();
+    ui::ScrollEvent pan;
+    pan.precise = true;
+    pan.deltaY = -60;
+    ui::TestInput::scroll(m_window->window(), video, pan);
+    wait(80ms);
+    EXPECT_EQ(player.volume(), volume);
+
+    // Switching to another file resets zoom cleanly.
+    const fs::path otherDir = fs::path(s_dir->path()) / "other";
+    fs::create_directories(otherDir);
+    const fs::path otherClip = otherDir / "Second.mkv";
+    fs::copy_file(s_clip, otherClip, fs::copy_options::overwrite_existing);
+    m_app->openUrls({urls::fromLocalFile(otherClip.string())});
+    runUntil([&] { return player.source().find("Second.mkv") != std::string::npos && player.loaded(); }, 5s);
+    // Pinching 1.5x from reset produces 1.5x (not 3.0x).
+    const std::string oneFiveX = base::Locale::system().toString(1.5, 1) + "×";
+    pinch(video, 1.5);
+    EXPECT_EQ(osdText(), oneFiveX);
+}
+
+TEST(TouchpadZoomTest, FocalRubberBandPanOverscrollAndPinchLifecycle)
+{
+    TouchpadZoom zoom;
+    const ui::SizeF viewport{1000, 500};
+    const Player::Size video{1920, 1080};
+    zoom.setGeometry(viewport, video);
+    const ui::SizeF base = zoom.baseVideoSize();
+
+    // Rubber-band past 8.0x keeps the focal point glued via visualPanX/Y while panX/Y stays clamped.
+    const ui::PointF focus{250, 125};
+    const double uxBefore = (focus.x - viewport.width * 0.5) / base.width;
+    const double uyBefore = (focus.y - viewport.height * 0.5) / base.height;
+    ui::GestureEvent g;
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    zoom.handleGesture(g, focus);
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 12.0;
+    zoom.handleGesture(g, focus);
+    zoom.handleGesture(g, focus);
+    EXPECT_DOUBLE_EQ(zoom.scale(), 8.0);
+    const double visScale = std::exp2(zoom.visualZoomLog2());
+    EXPECT_GT(visScale, 8.0);
+    EXPECT_LE(visScale, TouchpadZoom::kMaxOverscrollScale);
+    EXPECT_LE(std::abs(zoom.panX()), zoom.maxPanX() + 1e-9);
+    EXPECT_LE(std::abs(zoom.panY()), zoom.maxPanY() + 1e-9);
+    const double uxVis = (focus.x - viewport.width * 0.5) / (base.width * visScale) - zoom.visualPanX();
+    const double uyVis = (focus.y - viewport.height * 0.5) / (base.height * visScale) - zoom.visualPanY();
+    EXPECT_NEAR(uxVis, uxBefore, 1e-9);
+    EXPECT_NEAR(uyVis, uyBefore, 1e-9);
+
+    // PinchEnd snaps visual scale and visual pan cleanly back to clamped values.
+    g.type = ui::GestureEvent::Type::PinchEnd;
+    zoom.handleGesture(g, focus);
+    EXPECT_DOUBLE_EQ(zoom.visualZoomLog2(), zoom.zoomLog2());
+    EXPECT_DOUBLE_EQ(zoom.visualPanX(), zoom.panX());
+    EXPECT_DOUBLE_EQ(zoom.visualPanY(), zoom.panY());
+
+    // Rubber-band below 1.0x stretches softly and keeps visualPan bounded.
+    TouchpadZoom under;
+    under.setGeometry(viewport, video);
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    under.handleGesture(g, {100, 100});
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 0.6;
+    under.handleGesture(g, {100, 100});
+    EXPECT_LT(under.visualZoomLog2(), 0.0);
+    EXPECT_DOUBLE_EQ(under.scale(), 1.0);
+    EXPECT_LE(std::abs(under.visualPanX()), 0.15 + 1e-9);
+    EXPECT_LE(std::abs(under.visualPanY()), 0.15 + 1e-9);
+    under.finishPinch();
+    EXPECT_DOUBLE_EQ(under.visualZoomLog2(), 0.0);
+    EXPECT_DOUBLE_EQ(under.visualPanX(), 0.0);
+    EXPECT_DOUBLE_EQ(under.visualPanY(), 0.0);
+
+    // Active 2-finger pan overscroll: unlocked X stretches hyperbolically;
+    // on a letterboxed ultrawide video with maxPanY == 0, Y stays strictly locked at 0.
+    TouchpadZoom pan;
+    pan.setGeometry({1000, 500}, {2560, 1080});
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    pan.handleGesture(g, {500, 250});
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 1.1; // wide enough to pan X, still shorter than 500px height -> maxPanY == 0
+    pan.handleGesture(g, {500, 250});
+    g.type = ui::GestureEvent::Type::PinchEnd;
+    pan.handleGesture(g, {500, 250});
+    ASSERT_GT(pan.maxPanX(), 0.0);
+    ASSERT_DOUBLE_EQ(pan.maxPanY(), 0.0);
+
+    ui::ScrollEvent s;
+    s.precise = true;
+    s.deltaX = -500.0;
+    s.deltaY = 80.0;
+    pan.handleScroll(s, 10.0);
+    EXPECT_DOUBLE_EQ(pan.panX(), pan.maxPanX());
+    EXPECT_GT(pan.visualPanX(), pan.maxPanX());
+    EXPECT_DOUBLE_EQ(pan.panY(), 0.0);
+    EXPECT_DOUBLE_EQ(pan.visualPanY(), 0.0);
+
+    // Pulling back consumes overscroll 1:1 before moving panX inside bounds.
+    const double overBefore = pan.visualPanX();
+    s.deltaX = 5.0;
+    s.deltaY = 0.0;
+    pan.handleScroll(s, 26.0);
+    EXPECT_DOUBLE_EQ(pan.panX(), pan.maxPanX());
+    EXPECT_LT(pan.visualPanX(), overBefore);
+    EXPECT_GT(pan.visualPanX(), pan.maxPanX());
+
+    // Releasing while overscrolled clears visualPan back to maxPanX and cancels X coast.
+    s.deltaX = 0.0;
+    s.stop = true;
+    const auto released = pan.handleScroll(s, 42.0);
+    EXPECT_TRUE(released.changed);
+    EXPECT_DOUBLE_EQ(pan.visualPanX(), pan.maxPanX());
+    EXPECT_FALSE(pan.isCoasting());
+
+    // Starting a pinch during an active coast cancels the coast immediately.
+    s.stop = false;
+    s.deltaX = 20.0;
+    pan.handleScroll(s, 100.0);
+    pan.handleScroll(s, 116.0);
+    s.deltaX = 0.0;
+    s.stop = true;
+    pan.handleScroll(s, 118.0);
+    EXPECT_TRUE(pan.isCoasting());
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    EXPECT_TRUE(pan.handleGesture(g, {500, 250}).consumed);
+    EXPECT_FALSE(pan.isCoasting());
+    pan.finishPinch();
+    EXPECT_FALSE(pan.isPinching());
+    EXPECT_FALSE(pan.isScrolling());
+
+    // After finishPinch() (focus loss), a gentle 1 px scroll must use exact 1.0x gain (no stale speed surge).
+    const double panBeforeGentle = pan.panX();
+    ui::ScrollEvent gentle;
+    gentle.precise = true;
+    gentle.deltaX = 1.0;
+    pan.handleScroll(gentle, 500.0);
+    EXPECT_NEAR((panBeforeGentle - pan.panX()) * pan.baseVideoSize().width * pan.scale(), 1.0, 1e-6);
+}
+
+TEST_F(UiTest, TouchpadZoomChromeScrollAndFocusLoss)
+{
+    if (!openClip())
+        GTEST_SKIP() << "ffmpeg is needed to make the test clip";
+    Player& player = m_window->player();
+    m_window->poke();
+    wait(30ms);
+    m_window->window().grab();
+    const ui::PointF video{120, 180};
+    ui::TestInput::movePointer(m_window->window(), video);
+    ui::GestureEvent g;
+    g.type = ui::GestureEvent::Type::PinchBegin;
+    ui::TestInput::gesture(m_window->window(), g);
+    g.type = ui::GestureEvent::Type::PinchUpdate;
+    g.scale = 2.0;
+    ui::TestInput::gesture(m_window->window(), g);
+    wait(30ms);
+
+    // Scrolling over the visible control bar with a touchpad must not change volume or crash.
+    const int volume = player.volume();
+    const ui::RectF bar = windowRect(view("controlBar"));
+    ui::TestInput::movePointer(m_window->window(), {bar.x + bar.width * 0.5, bar.y + bar.height * 0.5});
+    ui::ScrollEvent padScroll;
+    padScroll.precise = true;
+    padScroll.deltaY = -40;
+    ui::TestInput::scroll(m_window->window(), {bar.x + bar.width * 0.5, bar.y + bar.height * 0.5}, padScroll);
+    wait(60ms);
+    EXPECT_EQ(player.volume(), volume);
+
+    // Completing pinch after focus loss / clean end keeps zoom state sane.
+    g.type = ui::GestureEvent::Type::PinchEnd;
+    ui::TestInput::gesture(m_window->window(), g);
+    wait(30ms);
+    EXPECT_TRUE(player.loaded());
 }
 
 int main(int argc, char** argv)

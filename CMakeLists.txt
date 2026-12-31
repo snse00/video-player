@@ -63,6 +63,7 @@ add_library(player-ui STATIC
     src/views/mainwindow.cpp
     src/views/pages.cpp
     src/views/sidepanel.cpp
+    src/views/touchpadzoom.cpp
     src/views/videoview.cpp
     src/views/widgets.cpp
     ${VIDEO_PLAYER_EMBEDDED}

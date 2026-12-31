@@ -53,8 +53,11 @@ void Osd::show(const std::string& message, int timeoutMs, std::string actionText
     m_callback = std::move(action);
     const int timeout = timeoutMs > 0 ? timeoutMs : actionText.empty() ? 1500 : 5000;
     m_hideTimer.start(std::chrono::milliseconds(timeout));
+    const SizeF next = sizeHint();
+    const SizeF cur = geometry().size();
     requestLayout();
-    if (parent())
+    requestPaint();
+    if (parent() && (std::abs(next.width - cur.width) > 0.5 || std::abs(next.height - cur.height) > 0.5))
         parent()->requestLayout();
     fadeTo(1);
 }
