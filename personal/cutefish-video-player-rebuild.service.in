@@ -1,0 +1,14 @@
+[Unit]
+Description=Rebuild and install custom Cutefish Video Player
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=__USER__
+Group=__GROUP__
+WorkingDirectory=__REPO_DIR__
+Environment=HOME=__HOME__
+ExecStart=__REPO_DIR__/personal/update.sh --build-only
+ExecStartPost=+/bin/sh -c 'dpkg-divert --list /usr/bin/cutefish-video-player | grep -q "[.]distrib$" && install -m 0755 -T "__REPO_DIR__/build/cutefish-video-player" /usr/bin/cutefish-video-player'
+ExecStartPost=__REPO_DIR__/personal/update.sh --stamp-only

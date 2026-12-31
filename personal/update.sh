@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Single driver for manual and systemd-triggered rebuilds of Cutefish Video Player.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_DIR="${ROOT_DIR}/build"
+STAMP_FILE="${BUILD_DIR}/.last-installed-ver"
+LOCK_FILE="${BUILD_DIR}/.update.lock"
+UPSTREAM_URL="https://github.com/cutefishos/video-player.git"
+REQUIRED_PKGS=(
+    cmake
+    pkg-config
+    gettext
+    libmpv-dev
+    libicu-dev
+    libavformat-dev
+    libavcodec-dev
+    libavutil-dev
+    libswscale-dev
+    libpng-dev
+)
+
+BUILD_ONLY=false
+STAMP_ONLY=false
+NO_INSTALL=false
+USE_MAIN=false
+DRY_RUN=false
+
+usage() {
+    cat <<'EOF'
+Usage: ./personal/update.sh [OPTIONS]
+
+Options:
+  --build-only  Fetch/rebase/build without installing or updating stamp (used by systemd)
+  --stamp-only  Write installed video-player|toolkit version stamp only (used by systemd)
+  --no-install  Fetch/rebase/build without installing or updating stamp
+  --main        Rebase onto upstream/main instead of the installed apt package SHA
+  --dry-run     Show remotes, installed versions, stamp, and whether a rebuild is needed
+  -h, --help    Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build-only) BUILD_ONLY=true ;;
+        --stamp-only) STAMP_ONLY=true ;;
+        --no-install) NO_INSTALL=true ;;
+        --main) USE_MAIN=true ;;
+        --dry-run) DRY_RUN=true ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
+    esac
+    shift
+done
+
+current_pkg_stamp() {
+    local vp_ver tk_ver
+    vp_ver="$(dpkg-query -W -f='${Version}' cutefish-video-player 2>/dev/null || true)"
+    tk_ver="$(dpkg-query -W -f='${Version}' cutefish-toolkit 2>/dev/null || true)"
+    if [[ -z "$vp_ver" ]]; then
+        return 1
+    fi
+    printf '%s|%s\n' "$vp_ver" "$tk_ver"
+}
+
+extract_vp_sha() {
+    local vp_ver
+    vp_ver="$(dpkg-query -W -f='${Version}' cutefish-video-player 2>/dev/null || true)"
+    if [[ "$vp_ver" =~ \.([0-9a-f]{7,40})- ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 1
+}
+
+ensure_upstream() {
+    if git -C "$ROOT_DIR" remote get-url upstream >/dev/null 2>&1; then
+        git -C "$ROOT_DIR" remote set-url upstream "$UPSTREAM_URL"
+    else
+        git -C "$ROOT_DIR" remote add upstream "$UPSTREAM_URL"
+    fi
+}
+
+check_deps() {
+    local missing=() pkg
+    for pkg in "${REQUIRED_PKGS[@]}"; do
+        if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q '^install ok installed$'; then
+            missing+=("$pkg")
+        fi
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo "Missing build dependencies: ${missing[*]}" >&2
+        echo "Run: ./personal/setup.sh" >&2
+        return 1
+    fi
+}
+
+configure_and_build() {
+    cmake -S "$ROOT_DIR" -B "$BUILD_DIR" \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF
+    cmake --build "$BUILD_DIR" --target cutefish-video-player -j"$(nproc)"
+}
+
+if [[ "$STAMP_ONLY" == true ]]; then
+    mkdir -p "$BUILD_DIR"
+    stamp="$(current_pkg_stamp)"
+    printf '%s\n' "$stamp" > "$STAMP_FILE"
+    echo "Recorded installed version stamp: ${stamp}"
+    exit 0
+fi
+
+if [[ "$DRY_RUN" == true ]]; then
+    installed_stamp="$(current_pkg_stamp || echo 'not-installed')"
+    recorded_stamp="(none)"
+    [[ -f "$STAMP_FILE" ]] && recorded_stamp="$(cat "$STAMP_FILE")"
+    target_sha="$(extract_vp_sha || echo 'upstream/main')"
+    echo "Repo dir:          ${ROOT_DIR}"
+    echo "Origin:            $(git -C "$ROOT_DIR" remote get-url origin 2>/dev/null || echo '(missing)')"
+    echo "Upstream:          $(git -C "$ROOT_DIR" remote get-url upstream 2>/dev/null || echo '(will add on run)')"
+    echo "Installed stamp:   ${installed_stamp}"
+    echo "Recorded stamp:    ${recorded_stamp}"
+    echo "Target SHA:        ${target_sha}"
+    if [[ "$installed_stamp" != "$recorded_stamp" ]]; then
+        echo "Rebuild needed:    yes"
+    else
+        echo "Rebuild needed:    no (versions match)"
+    fi
+    if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]]; then
+        echo "Working tree:      DIRTY (commit or stash before rebasing)"
+    else
+        echo "Working tree:      clean"
+    fi
+    exit 0
+fi
+
+if [[ "$(id -u)" -eq 0 ]]; then
+    echo "ERROR: Do not run update.sh as root (git/cmake must stay user-owned)." >&2
+    exit 1
+fi
+
+mkdir -p "$BUILD_DIR"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "Another update.sh run is already in progress; exiting." >&2
+    exit 1
+fi
+
+if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]]; then
+    echo "ERROR: Working tree has uncommitted changes; aborting to keep installed binary safe." >&2
+    git -C "$ROOT_DIR" status --short >&2
+    exit 1
+fi
+
+ensure_upstream
+
+need_fetch=true
+if [[ "$USE_MAIN" == true ]]; then
+    TARGET_REF="upstream/main"
+else
+    if TARGET_SHA="$(extract_vp_sha)"; then
+        TARGET_REF="$TARGET_SHA"
+        if git -C "$ROOT_DIR" cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null \
+            && git -C "$ROOT_DIR" merge-base --is-ancestor "$TARGET_SHA" HEAD; then
+            need_fetch=false
+            echo "HEAD already includes ${TARGET_SHA}; skipping fetch/rebase."
+        fi
+    else
+        echo "Could not parse commit SHA from cutefish-video-player; falling back to upstream/main" >&2
+        TARGET_REF="upstream/main"
+    fi
+fi
+
+if [[ "$need_fetch" == true ]]; then
+    echo "Fetching upstream..."
+    GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=15 \
+        git -C "$ROOT_DIR" fetch upstream --tags
+
+    echo "Rebasing HEAD onto ${TARGET_REF}..."
+    if ! git -C "$ROOT_DIR" rebase "$TARGET_REF"; then
+        if [[ "$BUILD_ONLY" == true ]]; then
+            echo "ERROR: Rebase conflict onto ${TARGET_REF} during automatic build; aborting rebase to keep repo clean." >&2
+            git -C "$ROOT_DIR" rebase --abort || true
+        else
+            cat >&2 <<EOF
+ERROR: Rebase conflict onto ${TARGET_REF}.
+Resolve conflicts, then run:
+  git add <files> && git rebase --continue
+  ./personal/update.sh
+Or cancel with:
+  git rebase --abort
+EOF
+        fi
+        exit 1
+    fi
+fi
+
+check_deps
+
+echo "Building cutefish-video-player..."
+if ! configure_and_build; then
+    echo "Incremental build failed; clearing CMake cache and retrying once..." >&2
+    rm -rf "${BUILD_DIR}/CMakeCache.txt" "${BUILD_DIR}/CMakeFiles"
+    configure_and_build
+fi
+
+if [[ "$BUILD_ONLY" == true || "$NO_INSTALL" == true ]]; then
+    echo "Build complete (install skipped). Binary: ${BUILD_DIR}/cutefish-video-player"
+    exit 0
+fi
+
+if ! dpkg-divert --list /usr/bin/cutefish-video-player 2>/dev/null | grep -q '[.]distrib$'; then
+    echo "Setting up dpkg-divert for /usr/bin/cutefish-video-player -> /usr/bin/cutefish-video-player.distrib"
+    sudo dpkg-divert --local --rename --add --divert /usr/bin/cutefish-video-player.distrib /usr/bin/cutefish-video-player
+fi
+
+echo "Installing custom binary to /usr/bin/cutefish-video-player..."
+sudo install -m 0755 -T "${BUILD_DIR}/cutefish-video-player" /usr/bin/cutefish-video-player
+
+stamp="$(current_pkg_stamp)"
+printf '%s\n' "$stamp" > "$STAMP_FILE"
+echo "Done. Installed custom binary for ${stamp}."
