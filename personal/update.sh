@@ -8,6 +8,7 @@ STAMP_FILE="${BUILD_DIR}/.last-installed-ver"
 LOCK_FILE="${BUILD_DIR}/.update.lock"
 LOG_FILE="${BUILD_DIR}/update.log"
 PREV_LOG_FILE="${BUILD_DIR}/update.log.prev"
+HISTORY_FILE="${BUILD_DIR}/update-history.log"
 FAILURE_LOG_FILE="${BUILD_DIR}/last-failure.log"
 MAX_LOG_BYTES=524288 # 512 KiB
 UPSTREAM_URL="https://github.com/cutefishos/video-player.git"
@@ -163,6 +164,8 @@ if [[ "$STAMP_ONLY" == false ]]; then
     exec > >(tee -a "$LOG_FILE") 2>&1
     RUN_TS="$(date -Iseconds)"
     RUN_MODE="manual"
+    TARGET_REF=""
+    FAIL_REASON=""
     [[ "$BUILD_ONLY" == true ]] && RUN_MODE="build-only (systemd)"
     [[ "$NO_INSTALL" == true ]] && RUN_MODE="no-install"
     echo ""
@@ -172,20 +175,28 @@ if [[ "$STAMP_ONLY" == false ]]; then
     echo "Recorded stamp:  $([[ -f "$STAMP_FILE" ]] && cat "$STAMP_FILE" || echo '(none)')"
     on_exit() {
         local rc=$?
-        local end_ts
+        local end_ts short_ts head_sha stamp_now
         end_ts="$(date -Iseconds)"
+        short_ts="$(date '+%Y-%m-%d %H:%M:%S')"
+        head_sha="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+        stamp_now="$(current_pkg_stamp || echo 'not-installed')"
         if (( rc == 0 )); then
             rm -f "$FAILURE_LOG_FILE"
+            printf '%s | OK | %s | HEAD=%s | %s\n' "$short_ts" "$RUN_MODE" "$head_sha" "$stamp_now" >> "$HISTORY_FILE"
             echo "=== [${end_ts}] RESULT: OK ==="
         else
+            local reason="${FAIL_REASON:-exit=${rc}}"
+            printf '%s | FAILED (%s) | %s | HEAD=%s | target=%s\n' \
+                "$short_ts" "$reason" "$RUN_MODE" "$head_sha" "${TARGET_REF:-unknown}" >> "$HISTORY_FILE"
             echo "=== [${end_ts}] RESULT: FAILED (exit=${rc}) ==="
-            if [[ ! -f "$FAILURE_LOG_FILE" ]]; then
+            if [[ "$FAIL_REASON" != "rebase-conflict" ]]; then
                 {
                     echo "timestamp: ${end_ts}"
+                    echo "reason:    ${reason}"
                     echo "mode:      ${RUN_MODE}"
                     echo "exit_code: ${rc}"
-                    echo "head:      $(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
-                    echo "installed: $(current_pkg_stamp || echo 'not-installed')"
+                    echo "head:      ${head_sha}"
+                    echo "installed: ${stamp_now}"
                     echo "--- tail of ${LOG_FILE} ---"
                     tail -n 120 "$LOG_FILE" 2>/dev/null || true
                 } > "$FAILURE_LOG_FILE"
@@ -197,6 +208,7 @@ if [[ "$STAMP_ONLY" == false ]]; then
 fi
 
 if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]]; then
+    FAIL_REASON="dirty-tree"
     echo "ERROR: Working tree has uncommitted changes; aborting to keep installed binary safe." >&2
     git -C "$ROOT_DIR" status --short >&2
     exit 1
@@ -228,6 +240,7 @@ if [[ "$need_fetch" == true ]]; then
 
     echo "Rebasing HEAD onto ${TARGET_REF}..."
     if ! git -C "$ROOT_DIR" rebase "$TARGET_REF"; then
+        FAIL_REASON="rebase-conflict"
         {
             echo "timestamp:  $(date -Iseconds)"
             echo "reason:     rebase-conflict"

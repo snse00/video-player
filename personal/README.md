@@ -32,12 +32,16 @@
    cat build/last-failure.log
    ```
    *(Deleted automatically after the next successful update.)*
-2. **See the full history of recent update runs:**
+2. **See one-line history of every update run (fastest check):**
+   ```bash
+   cat build/update-history.log
+   ```
+3. **See the full history of recent update runs:**
    ```bash
    tail -n 60 build/update.log
    journalctl -u cutefish-video-player-rebuild.service -n 50
    ```
-3. **Quick status check (read-only, safe anytime):**
+4. **Quick status check (read-only, safe anytime):**
    ```bash
    ./personal/update.sh --dry-run
    ```
@@ -95,5 +99,5 @@ sudo dpkg-divert --local --rename --remove /usr/bin/cutefish-video-player
 - **Your personal guide:** `personal/README.md` *(this file)*
 - **Technical notes for AI / future debugging:** `AGENTS.md`
 - **Auto-update script & systemd templates:** `personal/`
-- **Logs & version stamp (ignored by git):** `build/update.log`, `build/last-failure.log`, `build/.last-installed-ver`
+- **Logs & version stamp (ignored by git):** `build/update-history.log` (one line per run), `build/update.log`, `build/last-failure.log`, `build/.last-installed-ver`
 - **Custom code (isolated for easy updates):** `src/views/touchpadzoom.*`, `src/views/zoomengine.*`, `src/views/zoomgl.*`
