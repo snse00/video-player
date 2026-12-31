@@ -1094,6 +1094,10 @@ void MainWindow::bindShortcuts()
     bind(NoModifier, key::Right, [this] { seekBy(5); });
     bind(ShiftModifier, key::Left, [this] { seekBy(-30); });
     bind(ShiftModifier, key::Right, [this] { seekBy(30); });
+    bind(NoModifier, letter('j'), [this] { seekBy(-5); });
+    bind(NoModifier, letter('l'), [this] { seekBy(5); });
+    bind(ShiftModifier, letter('j'), [this] { seekBy(-30); });
+    bind(ShiftModifier, letter('l'), [this] { seekBy(30); });
     bind(NoModifier, key::Home, [this] { seekTo(0); });
     bind(NoModifier, key::End, [this] { seekTo(std::max(0.0, m_player.duration() - 1)); });
     bind(NoModifier, key::Up, [this, listWanted] {
@@ -1122,8 +1126,6 @@ void MainWindow::bindShortcuts()
     bind(NoModifier, '.', [this] { m_player.frameStep(false); });
     bind(NoModifier, key::PageUp, [this] { stepChapter(-1); });
     bind(NoModifier, key::PageDown, [this] { stepChapter(1); });
-    bind(NoModifier, letter('j'), [this] { cycleSubtitle(1); });
-    bind(ShiftModifier, letter('j'), [this] { cycleSubtitle(-1); });
     bind(NoModifier, letter('v'), [this] { toggleSubtitles(); });
     bind(NoModifier, letter('a'), [this] { cycleAudio(); });
     bind(NoModifier, letter('z'), [this] { shiftSubtitles(-0.1); });
