@@ -227,6 +227,13 @@ public:
 
     bool isVideoZoomed() const { return video->zoomSnapshot().zoomed; }
 
+    void toggleAlwaysOnTop()
+    {
+        m_alwaysOnTop = !m_alwaysOnTop;
+        m_owner.window().setAlwaysOnTop(m_alwaysOnTop);
+        m_owner.showOsd(m_alwaysOnTop ? tr("Always on top") : tr("Always on top off"));
+    }
+
     bool acceptsPointer() const override { return true; }
     CursorShape cursorShape() const override
     {
@@ -490,6 +497,7 @@ private:
     double m_lastLayoutH = -1.0;
     bool m_pinchActive = false;
     bool m_scrollActive = false;
+    bool m_alwaysOnTop = false;
     uint64_t m_sentPinchEndSeq = 0;
 };
 
@@ -1204,6 +1212,10 @@ void MainWindow::bindShortcuts()
             setVolume(m_player.volume() - 5);
     });
     bind(NoModifier, letter('m'), [this] { toggleMute(); });
+    bind(NoModifier, letter('t'), [this, listWanted] {
+        if (!listWanted())
+            m_root->toggleAlwaysOnTop();
+    });
     for (const uint32_t key : {letter('f'), uint32_t(0xffc8)}) {
         bind(NoModifier, key, [this] {
             if (hasMedia())
