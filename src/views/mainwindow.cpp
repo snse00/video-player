@@ -200,8 +200,6 @@ public:
         header->setButtonsCentered(true);
         content = header->setContent<HeaderContent>();
         setTracksHover(true);
-        m_singleClick.setSingleShot(true);
-        m_singleClick.onTimeout = [this] { m_owner.togglePause(true); };
     }
 
     void updateVideoGeometry()
@@ -330,12 +328,8 @@ protected:
         m_dragged = false;
         m_pressed = true;
         if (event.button == MouseButton::Left && event.clickCount == 2 && m_owner.hasMedia()) {
-            m_singleClick.stop();
-            m_doubleClicked = true;
             if (!m_owner.m_panelDismissed.isActive())
                 m_owner.toggleFullScreen();
-        } else {
-            m_doubleClicked = false;
         }
     }
 
@@ -347,7 +341,6 @@ protected:
         if (std::hypot(position.x - m_pressPosition.x, position.y - m_pressPosition.y) < kStartDragDistance)
             return;
         m_dragged = true;
-        m_singleClick.stop();
         if (!m_owner.isFullScreen() || !m_owner.hasMedia())
             window()->startMove();
     }
@@ -370,8 +363,6 @@ protected:
             return;
         switch (m_pressButton) {
         case MouseButton::Left:
-            if (!m_doubleClicked && !m_owner.m_panelDismissed.isActive())
-                m_singleClick.start(kDoubleClickInterval);
             break;
         case MouseButton::Right:
             m_owner.openContextMenu(position);
@@ -490,8 +481,6 @@ private:
     MouseButton m_pressButton = MouseButton::Left;
     bool m_pressed = false;
     bool m_dragged = false;
-    bool m_doubleClicked = false;
-    base::Timer m_singleClick;
     double m_wheelVolume = 0;
     double m_lastLayoutW = -1.0;
     double m_lastLayoutH = -1.0;

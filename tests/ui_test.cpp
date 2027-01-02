@@ -310,11 +310,11 @@ TEST_F(UiTest, ClickAndDoubleClick)
     m_window->window().grab();
     const ui::PointF video{40, m_window->window().size().height / 2};
 
-    // A click pauses once the double-click interval has passed.
+    // Single left-click / tap on the video does not toggle play/pause.
     click(video);
     EXPECT_FALSE(player.paused());
-    runUntil([&] { return player.paused(); }, 1500ms);
-    EXPECT_TRUE(player.paused());
+    wait(800ms);
+    EXPECT_FALSE(player.paused());
 }
 
 TEST_F(UiTest, MuteIsRemembered)
